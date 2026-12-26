@@ -1,9 +1,11 @@
 [package]
 name = "plato-tile-query"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Advanced tile query builder — filters, search, sort, pagination"
+description = "Builds descriptions of tile queries and caches their results; does not run queries"
 license = "MIT"
+repository = "https://github.com/SuperInstance/plato-tile-query"
+exclude = ["dist/", "src/plato_tile_query/", "tests/", "conftest.py", "pyproject.toml"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

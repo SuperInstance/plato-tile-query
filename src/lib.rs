@@ -1,6 +1,8 @@
 //! # plato-tile-query
 //!
-//! Advanced tile query builder — filters, search, sort, pagination.
+//! Builds a description of a tile query (filters, search, sort, page) and
+//! caches results you supply. It does not run queries: nothing here reads,
+//! filters or sorts tiles.
 //!
 //! Part of the PLATO framework.
 
@@ -9,9 +11,6 @@ use std::collections::HashMap;
 
 /// A single tile record: field name to JSON value.
 pub type Tile = HashMap<String, serde_json::Value>;
-
-/// Predicate applied to each tile after the main filters have run.
-pub type PostFilter = Box<dyn Fn(&Tile) -> bool + Send + Sync>;
 
 /// Sort direction for query results.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -137,11 +136,7 @@ pub struct TileQueryBuilder {
     page_size: usize,
     fields: Vec<String>,
     include_deleted: bool,
-    explain: bool,
-    cache_ttl: f64,
-    timeout_ms: f64,
     facet_fields: Vec<String>,
-    post_filter_fn: Option<PostFilter>,
 }
 
 impl Default for TileQueryBuilder {
@@ -163,11 +158,7 @@ impl TileQueryBuilder {
             page_size: 20,
             fields: Vec::new(),
             include_deleted: false,
-            explain: false,
-            cache_ttl: 0.0,
-            timeout_ms: 5000.0,
             facet_fields: Vec::new(),
-            post_filter_fn: None,
         }
     }
 
@@ -217,31 +208,8 @@ impl TileQueryBuilder {
         self
     }
 
-    pub fn explain(mut self) -> Self {
-        self.explain = true;
-        self
-    }
-
-    pub fn cache(mut self, ttl: f64) -> Self {
-        self.cache_ttl = ttl;
-        self
-    }
-
-    pub fn timeout(mut self, ms: f64) -> Self {
-        self.timeout_ms = ms;
-        self
-    }
-
     pub fn facet(mut self, fields: &[&str]) -> Self {
         self.facet_fields = fields.iter().map(|f| f.to_string()).collect();
-        self
-    }
-
-    pub fn post_filter<F>(mut self, f: F) -> Self
-    where
-        F: Fn(&HashMap<String, serde_json::Value>) -> bool + Send + Sync + 'static,
-    {
-        self.post_filter_fn = Some(Box::new(f));
         self
     }
 
@@ -256,13 +224,12 @@ impl TileQueryBuilder {
         self.page_size = 20;
         self.fields.clear();
         self.include_deleted = false;
-        self.explain = false;
-        self.cache_ttl = 0.0;
         self.facet_fields.clear();
-        self.post_filter_fn = None;
         self
     }
 
+    /// A summary of the query. It leaves out the domain and tags (see
+    /// `to_dict`); `estimated_cost` is a rough fixed formula, not a measurement.
     pub fn build_plan(&self) -> QueryPlan {
         let mut plan = QueryPlan {
             filters: self.filters.clone(),
@@ -289,9 +256,6 @@ impl TileQueryBuilder {
         plan.estimated_cost = self.filters.len() as f64 * 0.1;
         if !self.search.is_empty() {
             plan.estimated_cost += 0.3;
-        }
-        if self.post_filter_fn.is_some() {
-            plan.estimated_cost += 0.2;
         }
         plan.estimated_cost = plan.estimated_cost.min(1.0);
 
@@ -384,17 +348,11 @@ impl QueryCacheManager {
         }
     }
 
+    /// The key is the whole query in a fixed order, so two queries never share one.
     fn make_key(&self, query_dict: &HashMap<String, serde_json::Value>) -> String {
-        // HashMap iteration order is randomized, so the entries are sorted before
-        // they are serialized: the same query must always produce the same key.
         let mut entries: Vec<(&String, &serde_json::Value)> = query_dict.iter().collect();
         entries.sort_by(|a, b| a.0.cmp(b.0));
-        let raw = serde_json::to_string(&entries).unwrap_or_default();
-        md5::compute(raw.as_bytes())
-            .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<String>()[..16]
-            .to_string()
+        serde_json::to_string(&entries).unwrap_or_default()
     }
 
     pub fn get(&mut self, query_dict: &HashMap<String, serde_json::Value>) -> Option<&QueryCache> {
@@ -422,10 +380,14 @@ impl QueryCacheManager {
         total: usize,
         ttl: f64,
     ) {
-        if self.cache.len() >= self.max_size {
+        let key = self.make_key(query_dict);
+        if self.max_size == 0 {
+            return;
+        }
+        if self.cache.len() >= self.max_size && !self.cache.contains_key(&key) {
             self.evict();
         }
-        let key = self.make_key(query_dict);
+        let fingerprint = fnv1a_hex(key.as_bytes());
         self.cache.insert(
             key.clone(),
             QueryCache {
@@ -435,7 +397,7 @@ impl QueryCacheManager {
                 created_at: current_time(),
                 ttl: if ttl > 0.0 { ttl } else { self.default_ttl },
                 hit_count: 0,
-                query_plan_hash: self.make_key(query_dict),
+                query_plan_hash: fingerprint,
             },
         );
     }
@@ -495,20 +457,14 @@ fn current_time() -> f64 {
         .unwrap_or(0.0)
 }
 
-// Simple md5 implementation to avoid adding a dependency
-mod md5 {
-    pub fn compute(input: &[u8]) -> [u8; 16] {
-        // FNV-1a based fallback for deterministic hashing
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for &byte in input {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        let mut out = [0u8; 16];
-        out[..8].copy_from_slice(&hash.to_le_bytes());
-        out[8..].copy_from_slice(&hash.to_le_bytes());
-        out
+/// A short FNV-1a fingerprint. It is not a cryptographic hash.
+fn fnv1a_hex(input: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in input {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
+    format!("{hash:016x}")
 }
 
 #[cfg(test)]
@@ -588,8 +544,7 @@ mod tests {
             .in_domain("main")
             .with_tags(&["a"])
             .select(&["id"])
-            .include_deleted()
-            .explain();
+            .include_deleted();
         builder.reset();
 
         assert_eq!(builder.filter_count(), 0);
@@ -600,5 +555,33 @@ mod tests {
             builder.to_dict()["tags"],
             serde_json::Value::from(Vec::<String>::new())
         );
+    }
+
+    #[test]
+    fn replacing_an_entry_evicts_nothing() {
+        let a = TileQueryBuilder::new().search("a").to_dict();
+        let b = TileQueryBuilder::new().search("b").to_dict();
+        let mut cache = QueryCacheManager::new(2, 60.0);
+        cache.put(&a, Vec::new(), 1, 0.0);
+        cache.put(&b, Vec::new(), 2, 0.0);
+        cache.put(&b, Vec::new(), 3, 0.0);
+        assert!(cache.get(&a).is_some());
+        assert_eq!(cache.get(&b).unwrap().total, 3);
+    }
+
+    #[test]
+    fn a_cache_of_size_zero_holds_nothing() {
+        let q = TileQueryBuilder::new().to_dict();
+        let mut cache = QueryCacheManager::new(0, 60.0);
+        cache.put(&q, Vec::new(), 1, 0.0);
+        assert!(cache.get(&q).is_none());
+    }
+
+    #[test]
+    fn the_key_is_the_whole_query() {
+        let q = TileQueryBuilder::new().search("needle").to_dict();
+        let mut cache = QueryCacheManager::new(1, 60.0);
+        cache.put(&q, Vec::new(), 1, 0.0);
+        assert!(cache.get(&q).unwrap().key.contains("needle"));
     }
 }
