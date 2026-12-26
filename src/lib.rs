@@ -7,6 +7,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// A single tile record: field name to JSON value.
+pub type Tile = HashMap<String, serde_json::Value>;
+
+/// Predicate applied to each tile after the main filters have run.
+pub type PostFilter = Box<dyn Fn(&Tile) -> bool + Send + Sync>;
+
 /// Sort direction for query results.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SortOrder {
@@ -135,7 +141,7 @@ pub struct TileQueryBuilder {
     cache_ttl: f64,
     timeout_ms: f64,
     facet_fields: Vec<String>,
-    post_filter_fn: Option<Box<dyn Fn(&HashMap<String, serde_json::Value>) -> bool + Send + Sync>>,
+    post_filter_fn: Option<PostFilter>,
 }
 
 impl Default for TileQueryBuilder {
@@ -341,9 +347,7 @@ impl TileQueryBuilder {
     }
 
     pub fn complexity(&self) -> &'static str {
-        let n = self.filters.len()
-            + if self.search.is_empty() { 0 } else { 1 }
-            + self.tags.len();
+        let n = self.filters.len() + if self.search.is_empty() { 0 } else { 1 } + self.tags.len();
         if n == 0 {
             "simple"
         } else if n <= 3 {
@@ -381,7 +385,11 @@ impl QueryCacheManager {
     }
 
     fn make_key(&self, query_dict: &HashMap<String, serde_json::Value>) -> String {
-        let raw = serde_json::to_string(query_dict).unwrap_or_default();
+        // HashMap iteration order is randomized, so the entries are sorted before
+        // they are serialized: the same query must always produce the same key.
+        let mut entries: Vec<(&String, &serde_json::Value)> = query_dict.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let raw = serde_json::to_string(&entries).unwrap_or_default();
         md5::compute(raw.as_bytes())
             .iter()
             .map(|b| format!("{:02x}", b))
@@ -542,5 +550,55 @@ mod tests {
         cm.put(&qd, vec![HashMap::new()], 1, 0.0);
         assert!(cm.get(&qd).is_some());
         assert_eq!(cm.stats()["hits"], serde_json::Value::from(1));
+    }
+
+    #[test]
+    fn test_cache_key_is_order_independent() {
+        let mut cm = QueryCacheManager::new(10, 60.0);
+        let mut first = HashMap::new();
+        first.insert("z".to_string(), serde_json::Value::from(1));
+        first.insert("a".to_string(), serde_json::Value::from(2));
+        let mut second = HashMap::new();
+        second.insert("a".to_string(), serde_json::Value::from(2));
+        second.insert("z".to_string(), serde_json::Value::from(1));
+
+        cm.put(&first, vec![HashMap::new()], 1, 60.0);
+
+        // Same query, different insertion order -> same cache key -> cache hit.
+        assert!(cm.get(&second).is_some());
+        assert_eq!(cm.stats()["hits"], serde_json::Value::from(1));
+    }
+
+    #[test]
+    fn test_cache_uses_default_ttl_for_non_positive_ttl() {
+        let mut cm = QueryCacheManager::new(10, 60.0);
+        let mut qd = HashMap::new();
+        qd.insert("x".to_string(), serde_json::Value::from(1));
+
+        cm.put(&qd, vec![HashMap::new()], 1, -5.0);
+        assert!(cm.get(&qd).is_some());
+        assert_eq!(cm.stats()["hits"], serde_json::Value::from(1));
+    }
+
+    #[test]
+    fn test_reset_clears_builder_state() {
+        let mut builder = TileQueryBuilder::new()
+            .filter("status", FilterOp::Eq, Some("active".into()))
+            .search("hello")
+            .in_domain("main")
+            .with_tags(&["a"])
+            .select(&["id"])
+            .include_deleted()
+            .explain();
+        builder.reset();
+
+        assert_eq!(builder.filter_count(), 0);
+        assert!(!builder.has_search());
+        assert_eq!(builder.complexity(), "simple");
+        assert_eq!(builder.to_dict()["domain"], serde_json::Value::from(""));
+        assert_eq!(
+            builder.to_dict()["tags"],
+            serde_json::Value::from(Vec::<String>::new())
+        );
     }
 }
