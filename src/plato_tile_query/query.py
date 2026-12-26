@@ -1,6 +1,7 @@
 """Tile query builder — filtering, sorting, pagination, caching, explain plan, and facet counts."""
 import time
 import re
+import json
 import hashlib
 from dataclasses import dataclass, field
 from typing import Optional, Callable, Any
@@ -177,18 +178,20 @@ class TileQueryBuilder:
         return plan
 
     def to_dict(self) -> dict:
+        # Copies are returned so callers cannot mutate the builder state
+        # through the returned mapping.
         return {
-            "filters": self._filters,
+            "filters": [dict(f) for f in self._filters],
             "domain": self._domain,
             "search": self._search,
-            "tags": self._tags,
+            "tags": list(self._tags),
             "sort_by": self._sort_by,
             "sort_order": self._sort_order.value,
             "page": self._page,
             "page_size": self._page_size,
-            "fields": self._fields,
+            "fields": list(self._fields),
             "include_deleted": self._include_deleted,
-            "facet_fields": self._facet_fields,
+            "facet_fields": list(self._facet_fields),
         }
 
     @property
@@ -215,7 +218,9 @@ class QueryCacheManager:
         self._misses = 0
 
     def _make_key(self, query_dict: dict) -> str:
-        raw = str(sorted(query_dict.items()))
+        # The key must not depend on the insertion order of the query, so the
+        # query is serialized with sorted keys.
+        raw = json.dumps(query_dict, sort_keys=True, default=str)
         return hashlib.md5(raw.encode()).hexdigest()[:16]
 
     def get(self, query_dict: dict) -> Optional[QueryCache]:
@@ -234,7 +239,8 @@ class QueryCacheManager:
         key = self._make_key(query_dict)
         self._cache[key] = QueryCache(
             key=key, result=tiles, total=total,
-            created_at=time.time(), ttl=ttl or self.default_ttl,
+            created_at=time.time(),
+            ttl=ttl if ttl > 0 else self.default_ttl,
             query_plan_hash=key)
 
     def _evict(self):
@@ -244,7 +250,8 @@ class QueryCacheManager:
         del self._cache[oldest]
 
     def invalidate(self, query_dict: dict = None):
-        if query_dict:
+        # An empty query is still a valid key, so only None clears everything.
+        if query_dict is not None:
             key = self._make_key(query_dict)
             self._cache.pop(key, None)
         else:
