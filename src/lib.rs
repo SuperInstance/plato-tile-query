@@ -1,3 +1,4 @@
+#![doc = include_str!("../README.md")]
 //! # plato-tile-query
 //!
 //! Builds a description of a tile query (filters, search, sort, page) and
